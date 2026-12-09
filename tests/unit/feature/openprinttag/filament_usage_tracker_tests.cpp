@@ -5,6 +5,7 @@
 #include <feature/openprinttag/detail/requests_base.hpp>
 #include <feature/openprinttag/requests_read.hpp>
 #include <feature/filament_tracker/filament_tracker.hpp>
+#include <filament.hpp>
 #include <freertos/timing.hpp>
 #include <set>
 #include <utils/byte_utils.hpp>
@@ -51,6 +52,21 @@ inline ToolTag tag(uint8_t i) {
 }
 
 std::unordered_map<uint8_t, ToolTag> assigned_tags;
+std::unordered_map<uint8_t, FilamentType> loaded_filaments;
+
+PhysicalToolIndex VirtualExtension::to_physical() const {
+    const auto &self = static_cast<const VirtualToolIndex &>(*this);
+    return PhysicalToolIndex::from_raw(self.to_raw() % PhysicalToolIndex::count);
+}
+
+FilamentType FilamentType::for_tool(std::variant<VirtualToolIndex, NoTool> tool) {
+    const auto *virtual_tool = std::get_if<VirtualToolIndex>(&tool);
+    if (!virtual_tool) {
+        return FilamentType::none;
+    }
+    auto it = loaded_filaments.find(virtual_tool->to_raw());
+    return (it != loaded_filaments.end()) ? it->second : FilamentType::none;
+}
 
 namespace buddy::openprinttag {
 
@@ -184,4 +200,112 @@ TEST_CASE("buddy::openprinttag::filament_usage_tracker") {
             CHECK(report->remaining_weight_g == 0);
         }
     }
+}
+
+TEST_CASE("buddy::openprinttag::filament_usage_tracker::load") {
+    auto &tracker = filament_usage_tracker();
+    auto &ft = filament_tracker();
+
+    const auto initial_write_count = write_count;
+
+    const VirtualToolIndex t = tool(2);
+    const PhysicalToolIndex pt = t.to_physical();
+    const ToolTag tg = tag(2);
+
+    const float full_length = 1000;
+    const float full_weight = 500;
+    const float g_per_mm = full_weight / full_length;
+    stub_data[tg.field(MainField::nominal_full_length)] = full_length;
+    stub_data[tg.field(MainField::actual_netto_full_weight)] = full_weight;
+    stub_data[tg.field(AuxField::consumed_weight)] = 0.0f;
+
+    const auto consumed = [&] {
+        return std::any_cast<float>(stub_data[tg.field(AuxField::consumed_weight)]);
+    };
+
+    // Tagged spool is linked at the purge, the way Pause marks the filament as loaded
+    const auto link_tag = [&] {
+        assigned_tags.insert_or_assign(t.to_raw(), tg);
+        loaded_filaments.insert_or_assign(t.to_raw(), AdHocFilamentType { t });
+    };
+
+    const auto unload = [&] {
+        assigned_tags.erase(t.to_raw());
+        loaded_filaments.erase(t.to_raw());
+        ft.retracted_distances[pt] = std::nullopt;
+    };
+
+    // Some filament without a tag was printed; then the tool was emptied
+    loaded_filaments.insert_or_assign(t.to_raw(), FilamentType(PresetFilamentType::PLA));
+    ft.retracted_distances[pt] = 0;
+    ft.extruded_distances[t] = 100;
+    step_tracker();
+    ft.extruded_distances[t] = 150;
+    step_tracker();
+    unload();
+    step_tracker();
+
+    SECTION("load and purge are charged to the tag") {
+        // Feed reaches the nozzle, then continues
+        ft.retracted_distances[pt] = 0;
+        ft.extruded_distances[t] = 170;
+        step_tracker();
+
+        // Purge is planned right after the tag is linked, before the tracker steps
+        link_tag();
+        ft.extruded_distances[t] = 210;
+        step_tracker(); // init
+        step_tracker(); // write
+
+        CHECK(tracker.is_tracking(t));
+        CHECK(consumed() == 60 * g_per_mm);
+        CHECK(tracker.filament_report(t)->remaining_weight_g == full_weight - 60 * g_per_mm);
+
+        // Purge more is charged as well, not twice
+        ft.extruded_distances[t] = 220;
+        tracker.flush({ .tools = t });
+        step_tracker();
+        CHECK(consumed() == 70 * g_per_mm);
+    }
+
+    SECTION("an aborted load is not charged to the next tag") {
+        ft.retracted_distances[pt] = 0;
+        ft.extruded_distances[t] = 165;
+        step_tracker();
+
+        // Aborted: the filament gets pulled out of the extruder
+        ft.retracted_distances[pt] = std::nullopt;
+        step_tracker();
+
+        ft.retracted_distances[pt] = 0;
+        ft.extruded_distances[t] = 175;
+        step_tracker();
+        link_tag();
+        ft.extruded_distances[t] = 215;
+        step_tracker();
+        step_tracker();
+
+        CHECK(consumed() == 50 * g_per_mm);
+    }
+
+    SECTION("a tag linked to an already loaded filament is charged from the link") {
+        loaded_filaments.insert_or_assign(t.to_raw(), FilamentType(PresetFilamentType::PLA));
+        ft.retracted_distances[pt] = 0;
+        ft.extruded_distances[t] = 300;
+        step_tracker();
+
+        link_tag();
+        step_tracker();
+        ft.extruded_distances[t] = 310;
+        tracker.flush({ .tools = t });
+        step_tracker();
+
+        CHECK(consumed() == 10 * g_per_mm);
+    }
+
+    // Leave the shared stubs as other test cases expect them
+    unload();
+    step_tracker();
+    std::erase_if(stub_data, [&](const auto &item) { return item.first.tag == tg; });
+    write_count = initial_write_count;
 }

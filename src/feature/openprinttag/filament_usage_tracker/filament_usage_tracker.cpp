@@ -6,6 +6,7 @@
 #include <feature/openprinttag/requests_read_multi.hpp>
 #include <feature/openprinttag/requests_write.hpp>
 #include <feature/openprinttag/data_utils.hpp>
+#include <filament.hpp>
 #include <freertos/timing.hpp>
 #include <logging/log.hpp>
 #include <marlin_server.hpp>
@@ -15,6 +16,18 @@
 LOG_COMPONENT_REF(OpenPrintTag);
 
 namespace buddy::openprinttag {
+
+namespace {
+
+    /// Whether @p tool is in the middle of a filament load: the filament is engaged up to the nozzle,
+    /// but the tool is not marked as loaded yet (that happens at the purge).
+    /// After an unload, the retracted distance is unknown until the new filament reaches the nozzle.
+    bool is_loading(VirtualToolIndex tool) {
+        return FilamentType::for_tool(tool) == FilamentType::none
+            && filament_tracker().get_retracted_distance(tool.to_physical()).has_value();
+    }
+
+} // namespace
 
 FilamentUsageTracker &filament_usage_tracker() {
     static FilamentUsageTracker instance;
@@ -125,9 +138,18 @@ void FilamentUsageTracker::step() {
     auto &tool_data = tool_data_[current_tool_];
 
     const ToolTag::UIDHash new_assigned_tag = ToolTag::for_tool_assigned(current_tool_).transform(&ToolTag::uid_hash).value_or(ToolTag::no_tag_hash);
+    const uint32_t extruded_distance = filament_tracker().get_extruded_distance(current_tool_);
+
+    if (tool_data.assigned_tag == ToolTag::no_tag_hash && new_assigned_tag == ToolTag::no_tag_hash && !is_loading(current_tool_)) {
+        // Keep the base current while there is no tag, except during a load.
+        // The tag is assigned only at the purge, after the feed and (as moves are counted when planned)
+        // often also the purge itself were counted. Holding the base charges the whole load to the tag.
+        tool_data.base_extruded_distance_mm = extruded_distance;
+    }
+
     if (tool_data.assigned_tag != new_assigned_tag) {
         tool_data = ToolData {
-            .base_extruded_distance_mm = filament_tracker().get_extruded_distance(current_tool_),
+            .base_extruded_distance_mm = (tool_data.assigned_tag == ToolTag::no_tag_hash) ? tool_data.base_extruded_distance_mm : extruded_distance,
             .assigned_tag = new_assigned_tag,
             .init_pending = true,
             .unrecoverable_error = (new_assigned_tag == ToolTag::no_tag_hash),

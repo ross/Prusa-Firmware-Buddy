@@ -87,7 +87,8 @@ private:
 
         /// FilamentTracker::get_extruded_distance that corresponds to the current consumed_weight value in the tag
         /// Pending distance is current FilamentTracker::get_extruded_distance - base_extruded_distance
-        uint32_t base_extruded_distance_mm;
+        /// While no tag is assigned, the distance from which a newly assigned tag will be charged
+        uint32_t base_extruded_distance_mm = 0;
 
         /// Remaining filament on the spool that has been already commited
         float base_remaining_filament_g = NAN;
